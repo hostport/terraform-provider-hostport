@@ -1,0 +1,584 @@
+package provider
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+)
+
+func containerConfig(edit func(map[string]any)) map[string]any {
+	config := map[string]any{
+		"project_id": testProject, "name": "api", "image": "ghcr.io/acme/api:1", "port": 8080,
+		"env":           map[string]any{"LOG_LEVEL": "info"},
+		"secret_env_wo": map[string]any{"TOKEN": "tok_1"},
+		"registry":      map[string]any{"host": "ghcr.io", "credentials_wo": "robot:pat_1"},
+	}
+	if edit != nil {
+		edit(config)
+	}
+	return config
+}
+
+func mustJSON(v any) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
+
+func secretsOf(r recorded) map[string]string {
+	out := map[string]string{}
+	for _, s := range list(r.body["secrets"]) {
+		out[object(s)["address"].(string)] = object(s)["value"].(string)
+	}
+	return out
+}
+
+func TestEveryTypeIsAResourceWithItsSecretsWriteOnly(t *testing.T) {
+	h := newHarness(t)
+	for _, typ := range Types {
+		if h.schemas[typ.Name()] == nil {
+			t.Errorf("%s has no resource %s", typ.Key, typ.Name())
+		}
+	}
+	if h.schemas["hostport_project"] == nil {
+		t.Error("hostport_project is missing")
+	}
+
+	attrs := func(typeName string) map[string]*tfprotov6.SchemaAttribute {
+		out := map[string]*tfprotov6.SchemaAttribute{}
+		var walk func(prefix string, list []*tfprotov6.SchemaAttribute)
+		walk = func(prefix string, list []*tfprotov6.SchemaAttribute) {
+			for _, a := range list {
+				out[prefix+a.Name] = a
+				if a.NestedType != nil {
+					walk(prefix+a.Name+".", a.NestedType.Attributes)
+				}
+			}
+		}
+		walk("", h.schemas[typeName].Block.Attributes)
+		return out
+	}
+	container, bus := attrs("hostport_container"), attrs("hostport_events_bus")
+	for _, wo := range []*tfprotov6.SchemaAttribute{container["secret_env_wo"], container["registry.credentials_wo"],
+		bus["sources.signing_secret_wo"]} {
+		if wo == nil || !wo.WriteOnly || wo.Computed {
+			t.Errorf("a secret is not a write-only attribute: %+v", wo)
+		}
+	}
+	for _, version := range []string{"secret_env_wo_version", "registry.credentials_wo_version"} {
+		if container[version] == nil || container[version].WriteOnly {
+			t.Errorf("%s is not a version attribute kept in state", version)
+		}
+	}
+	if bus["sources.signing_secret_wo_version"] == nil {
+		t.Error("a child's secret has no version attribute")
+	}
+	if a := container["port"]; !a.Optional || !a.Computed {
+		t.Errorf("an optional field with a server default is not optional and computed: %+v", a)
+	}
+	for _, name := range []string{"id", "owner", "state"} {
+		if a := container[name]; !a.Computed || a.Optional {
+			t.Errorf("%s is not read-only: %+v", name, a)
+		}
+	}
+	if a := container["env"]; a.Computed {
+		t.Error("env is computed, so a variable another tool added would read as one to remove")
+	}
+	if a := bus["sources.name"]; !a.Required {
+		t.Error("a child's name is not required")
+	}
+}
+
+func TestACreateSendsSecretsBesideTheSettingsAndKeepsThemOutOfStateAndPlan(t *testing.T) {
+	h := newHarness(t)
+	resp, planned := h.plan("hostport_container", nil, containerConfig(nil))
+	noErrors(t, "planning", resp.Diagnostics)
+	applied := h.mustApply("hostport_container", nil, containerConfig(nil))
+
+	create := h.api.calls("POST", "/resources/containers")[0]
+	if create.header.Get("Hostport-Owner") != "terraform/ci" || create.header.Get("Idempotency-Key") == "" {
+		t.Errorf("the create's owner or idempotency key: %v", create.header)
+	}
+	want := map[string]string{"env.TOKEN": "tok_1", "registry.credentials": "robot:pat_1"}
+	if got := secretsOf(create); !reflect.DeepEqual(got, want) {
+		t.Errorf("secrets sent: %v, want %v", got, want)
+	}
+	settings := mustJSON(create.body["settings"])
+	for _, stated := range []string{`{"name":"TOKEN","secret":true}`, `"credentials":{"secret":true}`, `{"name":"LOG_LEVEL","value":"info"}`} {
+		if !strings.Contains(settings, stated) {
+			t.Errorf("settings %s do not state %s", settings, stated)
+		}
+	}
+	for _, where := range []string{settings, mustJSON(planned), mustJSON(applied.state), string(applied.private)} {
+		if strings.Contains(where, "tok_1") || strings.Contains(where, "pat_1") {
+			t.Fatalf("a secret's value is kept: %s", where)
+		}
+	}
+	if applied.state["id"] == nil || applied.state["owner"] != "terraform/ci" || applied.state["state"] != "Active" {
+		t.Errorf("state after create: %v", applied.state)
+	}
+	if ok, diff := h.unchanged(h.mustRefresh(applied), containerConfig(nil)); !ok {
+		t.Errorf("a plan right after the create changes something:\n%s", diff)
+	}
+}
+
+func TestACreateWritesWhatOnlyAnUpdateTakesOnceTheResourceExists(t *testing.T) {
+	h := newHarness(t)
+	h.api.afterCreate["sources"] = true
+	config := map[string]any{
+		"project_id": testProject, "name": "orders", "retention_hours": 24,
+		"sources": []any{map[string]any{"name": "stripe", "provider": "stripe", "signing_secret_wo": "whsec_1"}},
+	}
+	applied := h.mustApply("hostport_events_bus", nil, config)
+
+	creates := h.api.calls("POST", "/resources/events")
+	if len(creates) != 2 || creates[1].body["settings"].(map[string]any)["sources"] != nil || creates[1].body["secrets"] != nil {
+		t.Fatalf("the second create still states what only an update writes: %v", creates)
+	}
+	if creates[0].header.Get("Idempotency-Key") == creates[1].header.Get("Idempotency-Key") {
+		t.Error("a different create was sent under the same idempotency key")
+	}
+	updates := h.api.calls("PUT", "")
+	row := h.api.row("orders")
+	if len(updates) != 1 || updates[0].header.Get("If-Match") == "" || updates[0].header.Get("Hostport-Owner") != "terraform/ci" {
+		t.Fatalf("the update after the create: %v", updates)
+	}
+	if got := secretsOf(updates[0]); got["sources.stripe.signingSecret"] != "whsec_1" || row.values["sources.stripe.signingSecret"] != "whsec_1" {
+		t.Errorf("the child's secret was not written: %v", got)
+	}
+	if len(list(applied.state["sources"])) != 1 || strings.Contains(mustJSON(applied.state), "whsec_1") {
+		t.Errorf("state after the create: %v", applied.state)
+	}
+}
+
+func TestAnUpdateMatchesTheETagAndOwnerAndSendsASecretOnlyWhenItMustBeWritten(t *testing.T) {
+	h := newHarness(t)
+	applied := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(nil)))
+
+	applied = h.mustRefresh(h.mustApply("hostport_container", applied, containerConfig(func(c map[string]any) { c["port"] = 9090 })))
+	put := h.api.calls("PUT", "")[0]
+	if put.header.Get("If-Match") == "" || put.header.Get("Hostport-Owner") != "terraform/ci" {
+		t.Errorf("the update's If-Match or owner: %v", put.header)
+	}
+	if put.body["secrets"] != nil {
+		t.Errorf("an update that changes no secret sends their values: %v", put.body["secrets"])
+	}
+	if h.api.row("api").settings["port"] != float64(9090) {
+		t.Errorf("port was not written: %v", h.api.row("api").settings)
+	}
+
+	applied = h.mustRefresh(h.mustApply("hostport_container", applied, containerConfig(func(c map[string]any) {
+		c["port"], c["secret_env_wo"], c["secret_env_wo_version"] = 9090, map[string]any{"TOKEN": "tok_2"}, 2
+	})))
+	if got := secretsOf(h.api.calls("PUT", "")[1]); !reflect.DeepEqual(got, map[string]string{"env.TOKEN": "tok_2"}) {
+		t.Errorf("raising the version sent %v", got)
+	}
+
+	h.mustApply("hostport_container", applied, containerConfig(func(c map[string]any) {
+		c["port"], c["secret_env_wo"], c["secret_env_wo_version"] = 9090, map[string]any{"TOKEN": "tok_2"}, 2
+		c["registry"] = map[string]any{"host": "registry.example.test", "credentials_wo": "robot:pat_1"}
+	}))
+	if got := secretsOf(h.api.calls("PUT", "")[2]); !reflect.DeepEqual(got, map[string]string{"registry.credentials": "robot:pat_1"}) {
+		t.Errorf("changing the registry beside its credentials sent %v", got)
+	}
+}
+
+func TestAnUpdateToAResourceChangedSinceItWasReadIsRefused(t *testing.T) {
+	h := newHarness(t)
+	applied := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(nil)))
+	h.api.row("api").version++
+
+	_, diags := h.apply("hostport_container", applied, containerConfig(func(c map[string]any) { c["port"] = 9090 }))
+	if e := errorsOf(diags); !strings.Contains(e, "changed since Terraform read it") {
+		t.Errorf("a stale ETag answered %q", e)
+	}
+	if h.api.row("api").settings["port"] != float64(8080) {
+		t.Error("the refused update changed the resource")
+	}
+}
+
+func TestAReadKeepsToWhatTheConfigurationManagesAndShowsItsDrift(t *testing.T) {
+	h := newHarness(t)
+	h.api.afterCreate = map[string]bool{}
+	bus := map[string]any{"project_id": testProject, "name": "orders",
+		"types": []any{map[string]any{"name": "order.paid"}}}
+	applied := h.mustRefresh(h.mustApply("hostport_events_bus", nil, bus))
+	container := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(nil)))
+
+	row := h.api.row("orders")
+	row.settings["types"] = append(list(row.settings["types"]), map[string]any{"name": "order.refunded"})
+	api := h.api.row("api")
+	api.settings["env"] = append(list(api.settings["env"]), map[string]any{"name": "ADDED", "value": "elsewhere"})
+	api.settings["instances"] = float64(5)
+	if ok, diff := h.unchanged(h.mustRefresh(applied), bus); !ok {
+		t.Errorf("a child added elsewhere reads as one to remove:\n%s", diff)
+	}
+	if ok, diff := h.unchanged(h.mustRefresh(container), containerConfig(nil)); !ok {
+		t.Errorf("a variable added elsewhere, or a setting the configuration leaves out, reads as a change:\n%s", diff)
+	}
+
+	for _, entry := range list(api.settings["env"]) {
+		if nameOf(entry) == "LOG_LEVEL" {
+			object(entry)["value"] = "debug"
+		}
+	}
+	if ok, _ := h.unchanged(h.mustRefresh(container), containerConfig(nil)); ok {
+		t.Error("a managed variable changed elsewhere is not shown as drift")
+	}
+
+	h.api.mu.Lock()
+	delete(h.api.rows, api.id)
+	h.api.mu.Unlock()
+	if gone := h.mustRefresh(container); gone.state != nil {
+		t.Errorf("a resource deleted elsewhere stays in state: %v", gone.state)
+	}
+}
+
+// A pool created with a default client not specified in configuration must plan no change after create.
+func TestAListTheAPIFillsThatTheConfigurationLeavesOutPlansNoChange(t *testing.T) {
+	h := newHarness(t)
+	pool := map[string]any{"project_id": testProject, "name": "users"}
+	applied := h.mustApply("hostport_iam_pool", nil, pool)
+	h.api.row("users").settings["clients"] = []any{
+		map[string]any{"name": "client", "type": "public", "grants": []any{"authorization_code"}}}
+
+	if ok, diff := h.unchanged(h.mustRefresh(applied), pool); !ok {
+		t.Errorf("a client the API made reads as a change:\n%s", diff)
+	}
+}
+
+func TestAnEntryThatLeavesOutARequiredFieldIsRefused(t *testing.T) {
+	h := newHarness(t)
+	diags := h.validate("hostport_iam_pool", map[string]any{"project_id": testProject, "name": "users",
+		"clients": []any{map[string]any{"name": "web", "grants": []any{"authorization_code"}}}})
+
+	if e := errorsOf(diags); !strings.Contains(e, `"type" is required in each entry`) {
+		t.Errorf("a client without its type is not refused: %q", e)
+	}
+}
+
+// What Terraform core proposes for an optional nested attribute it computes is the state's value only when every child
+// the state can hold is computed (see attributes).
+func TestNoFieldInsideAComputedNestedAttributeIsOneOnlyTheConfigurationSets(t *testing.T) {
+	h := newHarness(t)
+	var check func(typeName, path string, attributes []*tfprotov6.SchemaAttribute, inComputed bool)
+	check = func(typeName, path string, attributes []*tfprotov6.SchemaAttribute, inComputed bool) {
+		for _, a := range attributes {
+			if inComputed && !a.Computed && !a.WriteOnly {
+				t.Errorf("%s: %s%s is inside a computed nested attribute and is not computed", typeName, path, a.Name)
+			}
+			if a.NestedType != nil {
+				check(typeName, path+a.Name+".", a.NestedType.Attributes, inComputed || a.Optional && a.Computed)
+			}
+		}
+	}
+	for typeName, schema := range h.schemas {
+		check(typeName, "", schema.Block.Attributes, false)
+	}
+}
+
+func exportedContainer(project string) map[string]any {
+	// Matches exported Terraform config: every setting, secrets as write-only variables, no _version.
+	return map[string]any{
+		"project_id": project, "name": "legacy", "image": "ghcr.io/acme/legacy:3", "port": 3000, "instances": 2,
+		"env":           map[string]any{"MODE": "prod"},
+		"secret_env_wo": map[string]any{"DB_PASSWORD": "from-a-variable"},
+	}
+}
+
+func TestAnImportByIdOrByNameRecordsTerraformAndPlansNoChange(t *testing.T) {
+	h := newHarness(t)
+	settings := map[string]any{"image": "ghcr.io/acme/legacy:3", "port": 3000, "instances": 2,
+		"env": []any{map[string]any{"name": "MODE", "value": "prod"}, map[string]any{"name": "DB_PASSWORD", "secret": true}}}
+	row := h.api.add("containers", "legacy", "", settings)
+
+	byID, diags := h.importID("hostport_container", row.id)
+	noErrors(t, "importing by id", diags)
+	if h.api.row("legacy").owner != "terraform/ci" || byID.state["owner"] != "terraform/ci" {
+		t.Errorf("the import did not record Terraform: %v", byID.state)
+	}
+	if ok, diff := h.unchanged(byID, exportedContainer(testProject)); !ok {
+		t.Errorf("the plan after an import by id changes something:\n%s", diff)
+	}
+	if puts := h.api.calls("PUT", ""); len(puts) != 0 {
+		t.Errorf("an import wrote: %v", puts)
+	}
+
+	byName, diags := h.importID("hostport_container", testProject+"/legacy")
+	noErrors(t, "importing by name", diags)
+	if ok, diff := h.unchanged(byName, exportedContainer(testProject)); !ok {
+		t.Errorf("the plan after an import by name changes something:\n%s", diff)
+	}
+
+	// Raising the version after the import sends the value the configuration gives.
+	config := exportedContainer(testProject)
+	config["secret_env_wo_version"] = 1
+	h.mustApply("hostport_container", byName, config)
+	if got := secretsOf(h.api.calls("PUT", "")[0]); got["env.DB_PASSWORD"] != "from-a-variable" {
+		t.Errorf("the version raised after an import sent %v", got)
+	}
+}
+
+func TestAnImportPlansNoChangeAgainstAnExportThatLeavesOutAListOrWritesItEmpty(t *testing.T) {
+	h := newHarness(t)
+	db := h.api.add("databases", "db", "", map[string]any{"engine": "postgres", "version": "18", "region": "eu-north-1"})
+	bus := h.api.add("events", "bus", "", map[string]any{"region": "eu-north-1", "sources": []any{}, "types": []any{}, "webhooks": []any{}})
+
+	imported, diags := h.importID("hostport_database", db.id)
+	noErrors(t, "importing the database", diags)
+	exported := map[string]any{"project_id": testProject, "name": "db", "engine": "postgres", "version": "18", "region": "eu-north-1"}
+	if ok, diff := h.unchanged(imported, exported); !ok {
+		t.Errorf("the plan after importing a database with no custom roles changes something:\n%s", diff)
+	}
+
+	imported, diags = h.importID("hostport_events_bus", bus.id)
+	noErrors(t, "importing the bus", diags)
+	exported = map[string]any{"project_id": testProject, "name": "bus", "region": "eu-north-1",
+		"sources": []any{}, "types": []any{}, "webhooks": []any{}}
+	if ok, diff := h.unchanged(imported, exported); !ok {
+		t.Errorf("the plan after importing a bus with empty lists changes something:\n%s", diff)
+	}
+}
+
+func TestAnImportIsRefusedForAnotherOwnerOrType(t *testing.T) {
+	h := newHarness(t)
+	owned := h.api.add("containers", "theirs", "terraform/other", map[string]any{"image": "x"})
+	app := h.api.add("apps", "web", "", map[string]any{"port": 3000})
+
+	if _, diags := h.importID("hostport_container", owned.id); !strings.Contains(errorsOf(diags), "owned by terraform/other") {
+		t.Errorf("an import of another owner's resource answered %q", errorsOf(diags))
+	}
+	if _, diags := h.importID("hostport_container", app.id); !strings.Contains(errorsOf(diags), "Import it as hostport_app") {
+		t.Errorf("an import as the wrong type answered %q", errorsOf(diags))
+	}
+	if _, diags := h.importID("hostport_container", "legacy"); !strings.Contains(errorsOf(diags), "<project_id>/<name>") {
+		t.Errorf("an import by a bare name answered %q", errorsOf(diags))
+	}
+	if h.api.row("theirs").owner != "terraform/other" || h.api.row("web").owner != "" {
+		t.Error("a refused import changed an owner")
+	}
+}
+
+func TestAnImportAnsweredForAnotherResourceOrOwnerIsNotTakenIntoTheState(t *testing.T) {
+	h := newHarness(t)
+	row := h.api.add("containers", "legacy", "", map[string]any{"image": "x"})
+	other := h.api.add("containers", "other", "", map[string]any{"image": "y"})
+	cases := map[string]struct {
+		id     string
+		answer func(map[string]any)
+		want   string
+	}{
+		"another owner":           {row.id, func(d map[string]any) { d["owner"] = "terraform/other" }, `owned by "terraform/other"`},
+		"no owner":                {row.id, func(d map[string]any) { d["owner"] = "" }, `owned by ""`},
+		"another id":              {row.id, func(d map[string]any) { d["id"] = other.id }, "another resource"},
+		"no id":                   {row.id, func(d map[string]any) { delete(d, "id") }, "another resource"},
+		"another name, by name":   {testProject + "/legacy", func(d map[string]any) { d["name"] = "other" }, "another resource"},
+		"an id that is not an id": {testProject + "/legacy", func(d map[string]any) { d["id"] = "../other" }, "another resource"},
+	}
+	for name, c := range cases {
+		h.api.importAnswer = c.answer
+		imported, diags := h.importID("hostport_container", c.id)
+		if got := errorsOf(diags); imported != nil || !strings.Contains(got, c.want) {
+			t.Errorf("%s: imported %v, answered %q, want %q", name, imported, got, c.want)
+		}
+	}
+
+}
+
+func TestACreateOnlyFieldForcesAReplace(t *testing.T) {
+	h := newHarness(t)
+	applied := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(func(c map[string]any) { c["region"] = "se-sto" })))
+
+	resp, _ := h.plan("hostport_container", applied, containerConfig(func(c map[string]any) { c["region"] = "fi-hel" }))
+	noErrors(t, "planning", resp.Diagnostics)
+	if len(resp.RequiresReplace) != 1 || !resp.RequiresReplace[0].Equal(tftypes.NewAttributePath().WithAttributeName("region")) {
+		t.Errorf("a new region forces a replace by %v", resp.RequiresReplace)
+	}
+	resp, _ = h.plan("hostport_container", applied, containerConfig(func(c map[string]any) { c["port"] = 1 }))
+	if len(resp.RequiresReplace) != 0 {
+		t.Errorf("a new port forces a replace by %v", resp.RequiresReplace)
+	}
+}
+
+func TestADeleteMatchesTheETagAndWaitsForItsOperation(t *testing.T) {
+	h := newHarness(t)
+	applied := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(nil)))
+
+	noErrors(t, "destroying", h.destroy(applied))
+	del := h.api.calls("DELETE", "")[0]
+	if del.header.Get("If-Match") == "" || del.header.Get("Hostport-Owner") != "terraform/ci" {
+		t.Errorf("the delete's If-Match or owner: %v", del.header)
+	}
+	if h.api.row("api") != nil || len(h.api.calls("GET", "/operations/op-"+applied.state["id"].(string))) < 2 {
+		t.Error("the delete did not wait for its operation to succeed")
+	}
+}
+
+func TestConfiguringRefusesAnOldTerraformMissingCredentialsAndABadLabel(t *testing.T) {
+	h := newHarness(t)
+	good := map[string]any{"api_url": h.api.server.URL, "owner_label": "ci", "client_id": "sp-1", "client_secret": "sp-secret"}
+	with := func(edit func(map[string]any)) map[string]any {
+		c := map[string]any{}
+		for k, v := range good {
+			c[k] = v
+		}
+		edit(c)
+		return c
+	}
+	t.Setenv("HOSTPORT_CLIENT_ID", "")
+	t.Setenv("HOSTPORT_CLIENT_SECRET", "")
+	cases := map[string]struct {
+		version string
+		config  map[string]any
+		want    string
+	}{
+		"terraform 1.10":   {"1.10.5", good, "1.11 or later"},
+		"no credentials":   {"1.11.0", with(func(c map[string]any) { c["client_secret"] = nil }), "HOSTPORT_CLIENT_SECRET"},
+		"a label with a /": {"1.11.0", with(func(c map[string]any) { c["owner_label"] = "a/b" }), "owner_label"},
+		"plain http to a host": {"1.11.0", with(func(c map[string]any) { c["api_url"] = "http://api.hostport.net" }),
+			"must be https"},
+		"plain http to a name that starts as a loopback address": {"1.11.0",
+			with(func(c map[string]any) { c["api_url"] = "http://127.0.0.1.example.com" }), "must be https"},
+		"another scheme":          {"1.11.0", with(func(c map[string]any) { c["api_url"] = "ftp://api.hostport.net" }), "must be https"},
+		"no scheme":               {"1.11.0", with(func(c map[string]any) { c["api_url"] = "api.hostport.net" }), "is not a URL"},
+		"https":                   {"1.11.0", with(func(c map[string]any) { c["api_url"] = "https://api.example.test/" }), ""},
+		"plain http on localhost": {"1.11.0", with(func(c map[string]any) { c["api_url"] = "http://localhost:8080" }), ""},
+		"plain http on ::1":       {"1.11.0", with(func(c map[string]any) { c["api_url"] = "http://[::1]:8080" }), ""},
+		"opentofu 1.11":           {"1.11.2", good, ""},
+		"terraform 1.12":          {"1.12.0", good, ""},
+		"an unknown client":       {"", good, ""},
+	}
+	for name, c := range cases {
+		got := errorsOf(h.configure(c.version, c.config))
+		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+
+	t.Setenv("HOSTPORT_CLIENT_ID", "sp-1")
+	t.Setenv("HOSTPORT_CLIENT_SECRET", "sp-secret")
+	noErrors(t, "credentials from the environment", h.configure("1.11.0", map[string]any{"api_url": h.api.server.URL}))
+	t.Setenv("HOSTPORT_API_URL", "http://api.hostport.net")
+	if got := errorsOf(h.configure("1.11.0", map[string]any{"owner_label": "ci"})); !strings.Contains(got, "must be https") {
+		t.Errorf("plain http from HOSTPORT_API_URL: %q", got)
+	}
+}
+
+// A 307 or 308 has the client send its request again, body and all, wherever the Location says: the client secret
+// from the token endpoint, the secrets from a write.
+func TestARedirectIsNotFollowedSoNoSecretReachesWhereItPoints(t *testing.T) {
+	var mu sync.Mutex
+	var reached []string
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reached = append(reached, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization")+" "+string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(elsewhere.Close)
+
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, at := range []string{"/v1/auth/token", "/resources/containers"} {
+			h := newHarness(t)
+			redirected := 0
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, at) {
+					mu.Lock()
+					redirected++
+					mu.Unlock()
+					http.Redirect(w, r, elsewhere.URL+r.URL.Path, status)
+					return
+				}
+				h.api.serve(w, r)
+			}))
+			t.Cleanup(api.Close)
+			noErrors(t, "configuring", h.configure("1.11.0", map[string]any{"api_url": api.URL, "owner_label": "ci",
+				"client_id": "sp-1", "client_secret": "sp-secret"}))
+
+			_, diags := h.apply("hostport_container", nil, containerConfig(nil))
+			if got := errorsOf(diags); !strings.Contains(got, "redirect") || !strings.Contains(got, elsewhere.URL) {
+				t.Errorf("%d at %s: the create answered %q, not the redirect it refused", status, at, got)
+			}
+			mu.Lock()
+			if redirected != 1 {
+				t.Errorf("%d at %s: the request was sent %d times; a redirect is not tried again", status, at, redirected)
+			}
+			mu.Unlock()
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reached) != 0 {
+		t.Errorf("where a redirect pointed was sent:\n%s", strings.Join(reached, "\n"))
+	}
+}
+
+func TestAJSONValueReadsBackAsTheTextTheConfigurationOrTheAPIWroteIt(t *testing.T) {
+	h := newHarness(t)
+	schedule := func(payload string) map[string]any {
+		return map[string]any{"project_id": testProject, "name": "mail", "schedules": []any{map[string]any{
+			"name": "nightly", "schedule": "0 3 * * *", "time_zone": "UTC", "enabled": true, "payload": payload}}}
+	}
+	config := schedule(`{ "to": "ops", "attempts": [1, 2] }`)
+	applied := h.mustRefresh(h.mustApply("hostport_jobs_queue", nil, config))
+	sent := list(h.api.calls("POST", "/resources/queues")[0].body["settings"].(map[string]any)["schedules"])[0]
+	if !reflect.DeepEqual(object(sent)["payload"], map[string]any{"to": "ops", "attempts": []any{float64(1), float64(2)}}) {
+		t.Errorf("the payload was not sent as JSON: %v", sent)
+	}
+	if ok, diff := h.unchanged(applied, config); !ok {
+		t.Errorf("a payload the API answers in another order reads as a change:\n%s", diff)
+	}
+
+	row := h.api.add("queues", "legacy", "", map[string]any{})
+	row.settings["schedules"] = []any{map[string]any{"name": "hourly", "schedule": "0 * * * *", "timeZone": "UTC", "enabled": true,
+		"payload": json.RawMessage(`{"z":1,"a":{"b":"x"}}`)}}
+	imported, diags := h.importID("hostport_jobs_queue", row.id)
+	noErrors(t, "importing the queue", diags)
+	exported := map[string]any{"project_id": testProject, "name": "legacy", "schedules": []any{map[string]any{
+		"name": "hourly", "schedule": "0 * * * *", "time_zone": "UTC", "enabled": true, "payload": `{"z":1,"a":{"b":"x"}}`}}}
+	if ok, diff := h.unchanged(imported, exported); !ok {
+		t.Errorf("the plan after importing a payload changes something:\n%s", diff)
+	}
+
+	resp, err := h.server.ValidateResourceConfig(h.ctx, &tfprotov6.ValidateResourceConfigRequest{TypeName: "hostport_jobs_queue",
+		Config: h.dynamic(h.schemas["hostport_jobs_queue"].ValueType(), schedule("not json"))})
+	if err != nil || !strings.Contains(errorsOf(resp.Diagnostics), "Not JSON text") {
+		t.Errorf("a payload that is not JSON answered %q", errorsOf(resp.Diagnostics))
+	}
+}
+
+func TestASingletonIsCreatedUnderItsOneNameWithoutStatingIt(t *testing.T) {
+	h := newHarness(t)
+	config := map[string]any{"project_id": testProject, "plan": "Scratch Small"}
+	if e := errorsOf(h.validate("hostport_scratch_store", config)); e != "" {
+		t.Fatalf("validate: %s", e)
+	}
+	store := h.mustApply("hostport_scratch_store", nil, config)
+
+	if got := h.api.calls("POST", "/resources/scratch")[0].body["name"]; got != "scratch" {
+		t.Errorf("created as %v, not scratch", got)
+	}
+	if ok, diff := h.unchanged(h.mustRefresh(store), config); !ok {
+		t.Errorf("the plan after the create changes it:\n%s", diff)
+	}
+	if ok, diff := h.unchanged(h.mustRefresh(store), map[string]any{"project_id": testProject, "name": "scratch", "plan": "Scratch Small"}); !ok {
+		t.Errorf("stating its one name changes it:\n%s", diff)
+	}
+	if e := errorsOf(h.validate("hostport_scratch_store", map[string]any{"project_id": testProject, "name": "cache"})); !strings.Contains(e, "named scratch") {
+		t.Errorf("another name is not refused at validate: %q", e)
+	}
+
+	imported, diags := h.importID("hostport_scratch_store", testProject+"/scratch")
+	noErrors(t, "importing by its one name", diags)
+	if imported.state["id"] != store.state["id"] {
+		t.Errorf("imported %v, not %v", imported.state["id"], store.state["id"])
+	}
+}
