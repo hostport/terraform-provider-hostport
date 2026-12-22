@@ -32,10 +32,6 @@ A Hostport Scheduler, managed through the desired-state API.
 <a id="nestedatt--schedules"></a>
 ### Nested Schema for `schedules`
 
-Required:
-
-- `name` (String) The schedule's name, unique in the scheduler.
-
 Optional:
 
 - `body` (String) The JSON a run sends, as compact JSON text as the scheduler keeps it, such as {"job":"nightly"}.
@@ -45,6 +41,7 @@ Optional:
 - `event_subject` (String) For an Events instance target: the event's subject.
 - `event_type` (String) For an Events instance target: the type of the event a run publishes.
 - `method` (String) The HTTP method a run is sent with: POST, PUT, PATCH, GET or DELETE. Defaults to POST.
+- `name` (String) The schedule's name, unique in the scheduler. Required in each entry.
 - `notify_after` (Number) How many runs in a row fail before the scheduler notifies, 1 to 100. Defaults to 1.
 - `overlap` (String) What a run due while the last one still runs does: skip, allow or wait. Defaults to skip.
 - `path` (String) The path a run is sent to on a service, starting with /.
@@ -57,10 +54,10 @@ Optional:
 <a id="nestedatt--webhooks"></a>
 ### Nested Schema for `webhooks`
 
-Required:
+Optional:
 
-- `name` (String) The URL target's name, unique in the scheduler: 1-63 lowercase letters, digits or hyphens, starting with a letter.
-- `url` (String) The HTTPS URL runs are sent to, path and query included, written as the scheduler keeps it: a lowercase host, no default port, and a path (https://partner.example/ rather than https://partner.example). A changed URL is a new URL target, with a new signing secret and no auth header.
+- `name` (String) The URL target's name, unique in the scheduler: 1-63 lowercase letters, digits or hyphens, starting with a letter. Required in each entry.
+- `url` (String) The HTTPS URL runs are sent to, path and query included, written as the scheduler keeps it: a lowercase host, no default port, and a path (https://partner.example/ rather than https://partner.example). A changed URL is a new URL target, with a new signing secret and no auth header. Required in each entry.
 
 <a id="nestedatt--schedules--target"></a>
 ### Nested Schema for `schedules.target`

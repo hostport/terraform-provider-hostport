@@ -75,6 +75,8 @@ func TestEveryPublishedTypeLoadsWithItsSecretsAndKeyedLists(t *testing.T) {
 		{field("events", "sources", "signingSecret"), Secret},
 		{field("identityPools", "clients"), Objects},
 		{field("apps", "domains"), List},
+		{field("apps", "idleTimeoutSeconds"), Integer},
+		{field("apps", "requestsPerInstance"), Integer},
 		{field("queues", "schedules", "payload"), JSON},
 	}
 	for _, c := range checks {

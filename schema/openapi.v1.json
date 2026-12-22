@@ -6753,7 +6753,7 @@
           },
           "instances": {
             "type": "integer",
-            "description": "How many instances run.",
+            "description": "How many instances run; On demand, the most it starts.",
             "minimum": 0,
             "x-hostport-takesEffect": "at-once",
             "x-hostport-restarts": false
@@ -6861,6 +6861,22 @@
           "public": {
             "type": "boolean",
             "description": "Whether the app answers on its public hostname.",
+            "x-hostport-takesEffect": "at-once",
+            "x-hostport-restarts": true
+          },
+          "idleTimeoutSeconds": {
+            "type": "integer",
+            "description": "On demand: seconds it serves nothing before its instances stop, from 300 to 3600. Defaults to 900.",
+            "minimum": 300,
+            "maximum": 3600,
+            "x-hostport-takesEffect": "at-once",
+            "x-hostport-restarts": true
+          },
+          "requestsPerInstance": {
+            "type": "integer",
+            "description": "On demand: the requests in flight one instance takes before another is started, from 1 to 250. Defaults to 50.",
+            "minimum": 1,
+            "maximum": 250,
             "x-hostport-takesEffect": "at-once",
             "x-hostport-restarts": true
           },

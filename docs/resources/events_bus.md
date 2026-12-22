@@ -61,25 +61,19 @@ Optional:
 <a id="nestedatt--types"></a>
 ### Nested Schema for `types`
 
-Required:
-
-- `name` (String) The type a publisher sends, such as order.created. Never hostport.*, which is Hostport's own.
-
 Optional:
 
 - `description` (String) What the type means, up to 500 characters.
+- `name` (String) The type a publisher sends, such as order.created. Never hostport.*, which is Hostport's own. Required in each entry.
 - `sample` (String) An example of the event's data, as JSON text of at most 16 KiB.
 
 <a id="nestedatt--webhooks"></a>
 ### Nested Schema for `webhooks`
 
-Required:
-
-- `name` (String) The webhook's name, unique in the instance: a lowercase letter, then up to 39 lowercase letters, digits or hyphens.
-
 Optional:
 
 - `max_concurrency` (Number) Deliveries in flight at once, 1 to 100.
+- `name` (String) The webhook's name, unique in the instance: a lowercase letter, then up to 39 lowercase letters, digits or hyphens. Required in each entry.
 - `ordered` (Boolean) Whether events are delivered one at a time, in the order they were published.
 - `receive` (List of String) The types it receives, at most 20: each an exact type or a prefix ending in '*'.
 - `retry` (Attributes) How a failed delivery is retried before it becomes a dead letter. (see [below for nested schema](#nestedatt--webhooks--retry))

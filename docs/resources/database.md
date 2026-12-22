@@ -39,13 +39,10 @@ A Hostport Database, managed through the desired-state API.
 <a id="nestedatt--custom_roles"></a>
 ### Nested Schema for `custom_roles`
 
-Required:
-
-- `name` (String) The role's name: 1 to 63 lowercase letters, digits and _, starting with a letter.
-
 Optional:
 
 - `bypass_rls` (Boolean) Whether the role bypasses row-level security: it then reads and writes every row of every table, whatever the policies say. Left out, a new role does not.
+- `name` (String) The role's name: 1 to 63 lowercase letters, digits and _, starting with a letter. Required in each entry.
 
 <a id="nestedatt--maintenance_window"></a>
 ### Nested Schema for `maintenance_window`

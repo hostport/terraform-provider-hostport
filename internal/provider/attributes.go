@@ -33,9 +33,11 @@ import (
 //     computed (objchange's optionalValueNotComputable), taking it to have come from configuration, so a pool's clients
 //     the API made read as a change on every plan after the create;
 //   - a secret is a write-only attribute with a version attribute that sends its value again when raised;
-//   - a keyed list, and a block holding a write-only attribute, are optional and not computed: Terraform does not let a
-//     computed attribute hold a write-only one, and the variables or children a configuration does not name are not
-//     its to remove.
+//   - a keyed list of variables, or a block or list holding a write-only attribute, is optional and not computed:
+//     Terraform does not let a computed attribute hold a write-only one, and omitted variables stay untouched;
+//   - a list of named children with no write-only attribute is optional and computed with keepEmptyChildren: an import
+//     whose API answers [] plans no change whether HCL omits the attribute or writes [], while omitting a non-empty
+//     list clears it from state so Terraform stops managing those children without removing them on the server.
 func attributes(fields []schema.Field, element bool) map[string]rschema.Attribute {
 	return nestedAttributes(fields, element, false)
 }
@@ -75,11 +77,19 @@ func nestedAttributes(fields []schema.Field, element, inComputed bool) map[strin
 				Description: "Raise it to send every value in " + wo + " again.",
 			}
 		case schema.Children:
-			out[name] = rschema.ListNestedAttribute{
-				NestedObject: rschema.NestedAttributeObject{Attributes: nestedAttributes(f.Fields, true, inComputed)},
-				Optional:     true,
-				Description:  describe(f.Description, "Entries are matched by name. An entry left out is no longer managed here and stays as it is."),
+			computed := !f.HasWriteOnly()
+			a := rschema.ListNestedAttribute{
+				NestedObject: rschema.NestedAttributeObject{Attributes: nestedAttributes(f.Fields, true, inComputed || computed)},
+				Optional:     true, Computed: computed,
+				Description: describe(f.Description, "Entries are matched by name. An entry left out is no longer managed here and stays as it is."),
 			}
+			if inComputed || computed {
+				a.NestedObject.Validators = requiredIn(f.Fields)
+			}
+			if computed && !element {
+				a.PlanModifiers = []planmodifier.List{keepEmptyChildren{}}
+			}
+			out[name] = a
 		case schema.Objects:
 			computed := !f.HasWriteOnly() && !required(f)
 			a := rschema.ListNestedAttribute{
@@ -260,4 +270,25 @@ func (o oneName) ValidateString(_ context.Context, req validator.StringRequest, 
 	}
 	resp.Diagnostics.AddAttributeError(req.Path, "Not this "+o.display+"'s name",
 		fmt.Sprintf("A project holds one %s, and it is named %s: leave name out, or set it to %s.", o.display, o.name, o.name))
+}
+
+// keepEmptyChildren keeps an empty list in state when configuration leaves a schema.Children attribute out, so an
+// import whose API answers with [] plans zero diff whether HCL omits the attribute or writes []. A non-empty list
+// left out of configuration still plans null so Terraform stops managing those children without removing them.
+type keepEmptyChildren struct{}
+
+func (keepEmptyChildren) Description(context.Context) string {
+	return "Keep an empty list in state when configuration leaves it out, and clear a non-empty list."
+}
+func (k keepEmptyChildren) MarkdownDescription(ctx context.Context) string { return k.Description(ctx) }
+
+func (keepEmptyChildren) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if !req.ConfigValue.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	if !req.StateValue.IsNull() && !req.StateValue.IsUnknown() && len(req.StateValue.Elements()) == 0 {
+		resp.PlanValue = req.StateValue
+		return
+	}
+	resp.PlanValue = types.ListNull(req.PlanValue.ElementType(ctx))
 }

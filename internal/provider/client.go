@@ -431,8 +431,10 @@ func (c *Client) importedAs(imported *Resource, reference string, byName bool) e
 // Operation is a long-running action, such as a delete, as GET /v1/operations/{id} answers it.
 type Operation struct {
 	ID     string `json:"id"`
+	Kind   string `json:"kind"`
 	Status string `json:"status"`
 	Step   struct {
+		Code    string `json:"code"`
 		Message string `json:"message"`
 	} `json:"step"`
 	Error *struct {
@@ -466,7 +468,8 @@ func (c *Client) follow(ctx context.Context, body []byte) error {
 	return c.WaitOperation(ctx, operation.ID)
 }
 
-// WaitOperation waits until the operation succeeds, and fails when it fails, is canceled or waits on someone.
+// WaitOperation waits until the operation finishes (or a delete enters backup retention), and fails when it fails,
+// is canceled or waits on someone.
 func (c *Client) WaitOperation(ctx context.Context, id string) error {
 	for {
 		r, err := c.send(ctx, request{method: http.MethodGet, path: "/v1/operations/" + url.PathEscape(id), retry: true})
@@ -483,6 +486,12 @@ func (c *Client) WaitOperation(ctx context.Context, id string) error {
 		switch operation.Status {
 		case "succeeded":
 			return nil
+		case "running":
+			// A database delete with backups stays running at step "retained" until the 7-day retention window purges;
+			// teardown, billing stop, detach and release have already committed.
+			if operation.Step.Code == "retained" && (operation.Kind == "" || operation.Kind == "delete") {
+				return nil
+			}
 		case "failed", "canceled":
 			detail := operation.Step.Message
 			if operation.Error != nil && operation.Error.Detail != "" {

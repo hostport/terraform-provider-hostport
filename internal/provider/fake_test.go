@@ -26,7 +26,12 @@ type fakeAPI struct {
 	// afterCreate are the settings keys a create refuses as written_after_create.
 	afterCreate map[string]bool
 	operations  map[string]string
-	projects    map[string]map[string]any
+	// operationAnswers returns the GET /v1/operations/{id} payload when set, letting tests drive retention or failure steps.
+	operationAnswers func(id, rowID string, call int) map[string]any
+	operationCalls   map[string]int
+	// putHook runs before a PUT mutates the row; a non-zero status refuses the write with that error.
+	putHook  func(row *fakeRow, body map[string]any) (status int, code, detail string)
+	projects map[string]map[string]any
 	// projectResources counts the resources a project's delete is refused for.
 	projectResources int
 	// projectCentre is whether a project holds the untouched Observability Center the platform made, which its delete
@@ -51,11 +56,14 @@ type recorded struct {
 
 var keyedLists = map[string]bool{"env": true, "types": true, "sources": true, "webhooks": true}
 
-var resourceTypes = map[string]string{"apps": "app", "containers": "container", "databases": "database", "events": "events.bus", "queues": "jobs.queue"}
+var resourceTypes = map[string]string{
+	"apps": "app", "containers": "container", "databases": "database", "events": "events.bus",
+	"observability": "telemetry.center", "queues": "jobs.queue", "scheduler": "scheduler.clock",
+}
 
 func newFakeAPI(t *testing.T) *fakeAPI {
 	f := &fakeAPI{t: t, rows: map[string]*fakeRow{}, afterCreate: map[string]bool{}, operations: map[string]string{},
-		projects: map[string]map[string]any{}}
+		operationCalls: map[string]int{}, projects: map[string]map[string]any{}}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.server.Close)
 	return f
@@ -173,13 +181,22 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusOK, map[string]any{"id": row.id, "projectId": row.project, "type": row.resourceType, "name": row.name})
 	case len(parts) == 3 && parts[1] == "operations":
 		id := f.operations[parts[2]]
+		f.operationCalls[parts[2]]++
+		if f.operationAnswers != nil {
+			if payload := f.operationAnswers(parts[2], id, f.operationCalls[parts[2]]); payload != nil {
+				answer(w, http.StatusOK, payload)
+				return
+			}
+		}
 		if row := f.rows[id]; row != nil && row.state != "Deleting" {
 			row.state = "Deleting"
-			answer(w, http.StatusOK, map[string]any{"id": parts[2], "status": "running"})
+			answer(w, http.StatusOK, map[string]any{"id": parts[2], "kind": "delete", "status": "running",
+				"step": map[string]any{"code": "teardown", "message": "Removing from its region."}})
 			return
 		}
 		delete(f.rows, id)
-		answer(w, http.StatusOK, map[string]any{"id": parts[2], "status": "succeeded"})
+		answer(w, http.StatusOK, map[string]any{"id": parts[2], "kind": "delete", "status": "succeeded",
+			"step": map[string]any{"code": "done", "message": "Deleted."}})
 	case len(parts) == 6 && r.Method == http.MethodPost:
 		f.create(w, r, parts[3], parts[5], body)
 	case len(parts) == 7 || (len(parts) == 8 && parts[7] == "import"):
@@ -253,12 +270,21 @@ func (f *fakeAPI) item(w http.ResponseWriter, r *http.Request, row *fakeRow, bod
 			row.state = "Active"
 		}
 		answer(w, http.StatusOK, dto)
+	case strings.TrimSpace(r.Header.Get("If-Match")) == "":
+		refuse(w, http.StatusPreconditionRequired, "precondition_required",
+			"Send If-Match with the ETag of your last read of "+row.name+", so a change made since is not overwritten.")
 	case r.Header.Get("If-Match") != row.etag():
 		refuse(w, http.StatusPreconditionFailed, "precondition_failed", "Changed since read.")
 	case owner != row.owner:
 		answer(w, http.StatusConflict, map[string]any{"error": "resource_owned_elsewhere", "detail": "Owned by " + row.owner + ".",
 			"owner": row.owner})
 	case r.Method == http.MethodPut:
+		if f.putHook != nil {
+			if status, code, detail := f.putHook(row, body); status != 0 {
+				refuse(w, status, code, detail)
+				return
+			}
+		}
 		settings, _ := body["settings"].(map[string]any)
 		before := clone(row.settings)
 		for key, value := range settings {
