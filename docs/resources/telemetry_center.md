@@ -30,10 +30,6 @@ A Hostport Observability Center, managed through the desired-state API.
 <a id="nestedatt--alerts"></a>
 ### Nested Schema for `alerts`
 
-Required:
-
-- `name` (String) The rule's name, unique in the Observability Center.
-
 Optional:
 
 - `aggregation` (String) How each period's figure is made: average, p95, p99, sum, count or rate, as the signal allows.
@@ -44,6 +40,7 @@ Optional:
 - `match_level` (String) For log.count: the lowest level a line has to have to be counted: trace, debug, info, warn, error or fatal.
 - `match_text` (String) For log.count: text a line has to hold to be counted.
 - `missing_data` (String) What a period with no data counts as: ok, breaching, keep (the rule stays as it is) or no_data.
+- `name` (String) The rule's name, unique in the Observability Center. Required in each entry.
 - `period_minutes` (Number) How long each period is, in minutes: 1, 5 or 15.
 - `resource` (Attributes) The resource it watches, by name: exactly one of app, container, function, database, worker, queue, bus, identityPool, scheduler or scratch. A rule keeps the resource it was made for: to watch another, give it another name. (see [below for nested schema](#nestedatt--alerts--resource))
 - `severity` (String) How serious it is when it fires: critical, warning or info.

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -202,10 +203,7 @@ func (r *typeResource) Create(ctx context.Context, req resource.CreateRequest, r
 				rest = append(rest, secret)
 			}
 		}
-		var updated *Resource
-		if updated, err = r.client.Update(ctx, project, r.t.Key, live.ID, live.ETag, Write{Settings: settings, Secrets: rest}); err == nil {
-			live, err = r.client.Settle(ctx, project, r.t.Key, updated)
-		}
+		live, err = r.writeDeferred(ctx, project, live, deferred, settings, rest)
 	}
 	// Once the resource exists it goes into the state even when what follows failed, so Terraform replaces it
 	// rather than losing track of it.
@@ -213,6 +211,69 @@ func (r *typeResource) Create(ctx context.Context, req resource.CreateRequest, r
 	if err != nil {
 		resp.Diagnostics.AddError("Creating "+r.where(name), err.Error())
 	}
+}
+
+// writeDeferred applies settings that can only be written once the resource exists, retrying transient post-create
+// convergence refusals (such as an app's HTTP edge serving state not yet mirrored to core for analytics, a server-side
+// ETag bump while side state initializes, or a 502/503/504 from an initializing dependency).
+func (r *typeResource) writeDeferred(ctx context.Context, project string, live *Resource, deferred map[string]bool,
+	settings map[string]any, secrets []SecretValue) (*Resource, error) {
+	// Up to 15 retries (~72.5s at the 5s production poll) covers regional HTTP edge mirror and directory sync cycles.
+	const maxRetries = 15
+	for attempt := 0; ; attempt++ {
+		updated, err := r.client.Update(ctx, project, r.t.Key, live.ID, live.ETag, Write{Settings: settings, Secrets: secrets})
+		if err == nil {
+			return r.client.Settle(ctx, project, r.t.Key, updated)
+		}
+		if !shouldRetryDeferred(err, deferred, live, settings) || attempt >= maxRetries {
+			return live, err
+		}
+		delay := r.client.poll
+		if attempt == 0 && delay > time.Millisecond {
+			delay /= 2
+		}
+		if err := sleep(ctx, delay); err != nil {
+			return live, err
+		}
+		refreshed, readErr := r.client.Read(ctx, project, r.t.Key, live.ID)
+		if readErr != nil {
+			return live, readErr
+		}
+		if refreshed == nil {
+			return live, fmt.Errorf("%s was deleted while its post-create settings were being applied", live.Name)
+		}
+		live = refreshed
+	}
+}
+
+func shouldRetryDeferred(err error, deferred map[string]bool, live *Resource, settings map[string]any) bool {
+	if IsStatus(err, http.StatusPreconditionFailed) || IsStatus(err, http.StatusBadGateway) ||
+		IsStatus(err, http.StatusServiceUnavailable) || IsStatus(err, http.StatusGatewayTimeout) {
+		return true
+	}
+	if !deferred["analytics"] || !isAnalyticsGateClosed(err) {
+		return false
+	}
+	// A private app is never served through the HTTP edge, so retrying gate_closed cannot converge.
+	if pub, ok := live.canonical()["public"].(bool); ok && !pub {
+		return false
+	}
+	if pub, ok := settings["public"].(bool); ok && !pub {
+		return false
+	}
+	return true
+}
+
+func isAnalyticsGateClosed(err error) bool {
+	var refused *APIError
+	if !errors.As(err, &refused) {
+		return false
+	}
+	if refused.Status != http.StatusUnprocessableEntity && refused.Status != http.StatusConflict {
+		return false
+	}
+	return refused.Code == "gate_closed" ||
+		strings.Contains(strings.ToLower(refused.Detail), "not yet served through the http edge")
 }
 
 // applied writes the state an apply leaves: the plan, with what it knew only after apply taken from the resource; or,
@@ -339,8 +400,27 @@ func (r *typeResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	}
 	prior := v[0]
 	p := readPrivate(ctx, req.Private, &resp.Diagnostics)
+	project, _ := prior["project_id"].(string)
+	id, _ := prior["id"].(string)
 	name := fmt.Sprint(prior["name"])
-	err := r.client.Delete(ctx, prior["project_id"].(string), r.t.Key, prior["id"].(string), p.ETag)
+	if id == "" {
+		return
+	}
+	etag := strings.TrimSpace(p.ETag)
+	if etag == "" {
+		// Terraform and OpenTofu pass empty PlannedPrivate when destroying a tainted resource; read the current
+		// ETag so the server's If-Match and owner checks still run.
+		live, err := r.client.Read(ctx, project, r.t.Key, id)
+		if err != nil {
+			resp.Diagnostics.AddError("Deleting "+r.where(name), err.Error())
+			return
+		}
+		if live == nil {
+			return
+		}
+		etag = live.ETag
+	}
+	err := r.client.Delete(ctx, project, r.t.Key, id, etag)
 	if IsStatus(err, http.StatusPreconditionFailed) {
 		resp.Diagnostics.AddError("Deleting "+r.where(name), name+" changed since Terraform read it, so it was not "+
 			"deleted. Run terraform plan again to see what changed.")

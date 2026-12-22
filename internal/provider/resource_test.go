@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -65,7 +67,17 @@ func TestEveryTypeIsAResourceWithItsSecretsWriteOnly(t *testing.T) {
 		walk("", h.schemas[typeName].Block.Attributes)
 		return out
 	}
-	container, bus := attrs("hostport_container"), attrs("hostport_events_bus")
+	app, container, bus := attrs("hostport_app"), attrs("hostport_container"), attrs("hostport_events_bus")
+	for _, field := range []string{"idle_timeout_seconds", "requests_per_instance"} {
+		for _, res := range []struct {
+			name  string
+			attrs map[string]*tfprotov6.SchemaAttribute
+		}{{"hostport_app", app}, {"hostport_container", container}} {
+			if a := res.attrs[field]; a == nil || !a.Optional || !a.Computed {
+				t.Errorf("%s.%s is not optional and computed: %+v", res.name, field, a)
+			}
+		}
+	}
 	for _, wo := range []*tfprotov6.SchemaAttribute{container["secret_env_wo"], container["registry.credentials_wo"],
 		bus["sources.signing_secret_wo"]} {
 		if wo == nil || !wo.WriteOnly || wo.Computed {
@@ -326,6 +338,50 @@ func TestAnImportByIdOrByNameRecordsTerraformAndPlansNoChange(t *testing.T) {
 	}
 }
 
+func TestAnOnDemandAppRoundTripsScalingSettingsWithZeroDiff(t *testing.T) {
+	h := newHarness(t)
+	exported := func(idle, rpi int) map[string]any {
+		return map[string]any{
+			"project_id": testProject, "name": "e2e-web", "region": "se-sto", "plan": "Pay as you go",
+			"instances": 1, "max_instances": 0, "port": 3000, "public": true,
+			"idle_timeout_seconds": idle, "requests_per_instance": rpi,
+			"source": map[string]any{"repository": "https://github.com/acme/web", "branch": "main", "auto_deploy": true},
+		}
+	}
+
+	// Import an existing On-Demand app with scaling settings and confirm zero diff against its export.
+	existing := h.api.add("apps", "e2e-web", "", map[string]any{
+		"region": "se-sto", "plan": "Pay as you go", "instances": 1, "maxInstances": 0,
+		"port": 3000, "public": true, "idleTimeoutSeconds": 600, "requestsPerInstance": 40,
+		"source": map[string]any{"repository": "https://github.com/acme/web", "branch": "main", "autoDeploy": true},
+	})
+	imported, diags := h.importID("hostport_app", existing.id)
+	noErrors(t, "importing on-demand app", diags)
+	if ok, diff := h.unchanged(imported, exported(600, 40)); !ok {
+		t.Errorf("plan after importing on-demand app has drift:\n%s", diff)
+	}
+
+	// Updating both On-Demand scaling fields sends camelCase keys and converges with zero diff.
+	updated := h.mustRefresh(h.mustApply("hostport_app", imported, exported(1200, 80)))
+	if row := h.api.row("e2e-web"); row.settings["idleTimeoutSeconds"] != float64(1200) || row.settings["requestsPerInstance"] != float64(80) {
+		t.Errorf("on-demand settings were not written: %v", row.settings)
+	}
+	if ok, diff := h.unchanged(updated, exported(1200, 80)); !ok {
+		t.Errorf("plan after updating on-demand app has drift:\n%s", diff)
+	}
+
+	// Creating a fresh On-Demand app sends both fields in the create settings and plans zero diff afterward.
+	fresh := exported(900, 50)
+	fresh["name"] = "fresh-web"
+	created := h.mustRefresh(h.mustApply("hostport_app", nil, fresh))
+	if row := h.api.row("fresh-web"); row.settings["idleTimeoutSeconds"] != float64(900) || row.settings["requestsPerInstance"] != float64(50) {
+		t.Errorf("on-demand settings were not written at create: %v", row.settings)
+	}
+	if ok, diff := h.unchanged(created, fresh); !ok {
+		t.Errorf("plan after creating on-demand app has drift:\n%s", diff)
+	}
+}
+
 func TestAnImportPlansNoChangeAgainstAnExportThatLeavesOutAListOrWritesItEmpty(t *testing.T) {
 	h := newHarness(t)
 	db := h.api.add("databases", "db", "", map[string]any{"engine": "postgres", "version": "18", "region": "eu-north-1"})
@@ -344,6 +400,83 @@ func TestAnImportPlansNoChangeAgainstAnExportThatLeavesOutAListOrWritesItEmpty(t
 		"sources": []any{}, "types": []any{}, "webhooks": []any{}}
 	if ok, diff := h.unchanged(imported, exported); !ok {
 		t.Errorf("the plan after importing a bus with empty lists changes something:\n%s", diff)
+	}
+}
+
+func TestImportingSchedulerOrTelemetryCenterPlansNoChangeWhenHCLOmitsEmptyChildLists(t *testing.T) {
+	h := newHarness(t)
+	scheduler := h.api.add("scheduler", "scheduler", "", map[string]any{
+		"region": "fi-hel", "plan": "Starter", "schedules": []any{}, "webhooks": []any{},
+	})
+	centre := h.api.add("observability", "observability-center", "", map[string]any{
+		"region": "fi-hel", "alerts": []any{},
+	})
+
+	// Hand-written HCL omitting optional empty child lists must plan zero diff after import.
+	importedSched, diags := h.importID("hostport_scheduler_clock", scheduler.id)
+	noErrors(t, "importing the scheduler", diags)
+	omittedSched := map[string]any{"project_id": testProject, "region": "fi-hel", "plan": "Starter"}
+	if ok, diff := h.unchanged(importedSched, omittedSched); !ok {
+		t.Errorf("importing scheduler with omitted schedules/webhooks planned a change:\n%s", diff)
+	}
+	// Explicit empty lists (as emitted by Terraform export) must also plan zero diff.
+	explicitSched := map[string]any{"project_id": testProject, "region": "fi-hel", "plan": "Starter",
+		"schedules": []any{}, "webhooks": []any{}}
+	if ok, diff := h.unchanged(importedSched, explicitSched); !ok {
+		t.Errorf("importing scheduler with explicit empty lists planned a change:\n%s", diff)
+	}
+	// A subsequent Read after someone adds a schedule in the portal must still ignore unmanaged entries and plan zero diff.
+	h.api.row("scheduler").settings["schedules"] = []any{map[string]any{"name": "portal-only", "cron": "0 3 * * *"}}
+	if ok, diff := h.unchanged(h.mustRefresh(importedSched), omittedSched); !ok {
+		t.Errorf("portal-added schedule caused drift after import:\n%s", diff)
+	}
+
+	importedCentre, diags := h.importID("hostport_telemetry_center", centre.id)
+	noErrors(t, "importing the observability center", diags)
+	omittedCentre := map[string]any{"project_id": testProject, "region": "fi-hel"}
+	if ok, diff := h.unchanged(importedCentre, omittedCentre); !ok {
+		t.Errorf("importing telemetry center with omitted alerts planned a change:\n%s", diff)
+	}
+	explicitCentre := map[string]any{"project_id": testProject, "region": "fi-hel", "alerts": []any{}}
+	if ok, diff := h.unchanged(importedCentre, explicitCentre); !ok {
+		t.Errorf("importing telemetry center with explicit empty alerts planned a change:\n%s", diff)
+	}
+
+	// Removing a non-empty child list from HCL must still plan clearing it from state so Terraform stops managing it.
+	centreWithAlert := h.api.add("observability", "observability-center", "", map[string]any{
+		"region": "fi-hel", "alerts": []any{map[string]any{"name": "high-cpu", "signal": "cpu"}},
+	})
+	importedWithAlert, diags := h.importID("hostport_telemetry_center", centreWithAlert.id)
+	noErrors(t, "importing center with alert", diags)
+	_, planned := h.plan("hostport_telemetry_center", importedWithAlert, omittedCentre)
+	if planned["alerts"] != nil {
+		t.Errorf("omitting non-empty alerts in HCL kept %v in plan, want nil", planned["alerts"])
+	}
+
+	// On Create with alerts omitted (including Unknown proposed state as Terraform Core sends for Optional+Computed),
+	// PlanResourceChange must resolve alerts to nil rather than leaving it unknown.
+	centreSchema := h.schemas["hostport_telemetry_center"]
+	proposedCreate := proposed(centreSchema.Block.Attributes, omittedCentre, nil)
+	proposedCreate["alerts"] = unknown
+	createPlanResp, err := h.server.PlanResourceChange(h.ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         "hostport_telemetry_center",
+		PriorState:       h.dynamic(centreSchema.ValueType(), nil),
+		ProposedNewState: h.dynamic(centreSchema.ValueType(), proposedCreate),
+		Config:           h.dynamic(centreSchema.ValueType(), omittedCentre),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "planning create without alerts", createPlanResp.Diagnostics)
+	if got := h.decode("hostport_telemetry_center", createPlanResp.PlannedState)["alerts"]; got != nil {
+		t.Errorf("create plan without alerts got %v, want nil", got)
+	}
+
+	// Required fields inside computed child entries (such as alerts.name) must still be refused when omitted.
+	if e := errorsOf(h.validate("hostport_telemetry_center", map[string]any{
+		"project_id": testProject, "region": "fi-hel", "alerts": []any{map[string]any{"signal": "cpu"}},
+	})); !strings.Contains(e, `"name" is required in each entry`) {
+		t.Errorf("alert entry without name was not refused: %q", e)
 	}
 }
 
@@ -581,4 +714,260 @@ func TestASingletonIsCreatedUnderItsOneNameWithoutStatingIt(t *testing.T) {
 	if imported.state["id"] != store.state["id"] {
 		t.Errorf("imported %v, not %v", imported.state["id"], store.state["id"])
 	}
+}
+
+func TestADatabaseDeleteWithRetainedBackupsCompletesOnceRetained(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	h.ctx = ctx
+
+	db := h.mustRefresh(h.mustApply("hostport_database", nil, map[string]any{
+		"project_id": testProject, "name": "orders-db", "engine": "postgres", "version": "18", "region": "eu-north-1",
+	}))
+	dbID := db.state["id"].(string)
+
+	h.api.operationAnswers = func(opID, rowID string, call int) map[string]any {
+		if call == 1 {
+			return map[string]any{"id": opID, "kind": "delete", "status": "running",
+				"step": map[string]any{"code": "teardown", "message": "Waiting for fi-hel to remove it."}}
+		}
+		delete(h.api.rows, rowID)
+		return map[string]any{"id": opID, "kind": "delete", "status": "running",
+			"step": map[string]any{"code": "retained", "message": "Removed. Its backups are kept until 2026-12-28 00:00 UTC, then erased."}}
+	}
+
+	noErrors(t, "destroying database with backup retention", h.destroy(db))
+	if polls := len(h.api.calls("GET", "/operations/op-"+dbID)); polls != 2 {
+		t.Errorf("expected 2 operation polls (teardown then retained), got %d", polls)
+	}
+	if h.api.row("orders-db") != nil {
+		t.Error("retained database row was not removed")
+	}
+
+	// A non-delete operation that happens to carry step.code == "retained" while running must not exit early.
+	h2 := newHarness(t)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel2()
+	h2.ctx = ctx2
+	proj := h2.mustApply("hostport_project", nil, map[string]any{"name": "shop"})
+	h2.api.projectCentre = true
+	h2.api.operationAnswers = func(opID, _ string, call int) map[string]any {
+		if call == 1 {
+			return map[string]any{"id": opID, "kind": "project_delete", "status": "running",
+				"step": map[string]any{"code": "retained", "message": "Waiting for children."}}
+		}
+		return map[string]any{"id": opID, "kind": "project_delete", "status": "succeeded",
+			"step": map[string]any{"code": "done", "message": "Deleted, with everything in it."}}
+	}
+	noErrors(t, "destroying project", h2.destroy(proj))
+	if polls := len(h2.api.calls("GET", "/v1/operations/project-delete")); polls != 2 {
+		t.Errorf("non-delete operation exited early on retained step: got %d poll(s), want 2", polls)
+	}
+}
+
+func TestADeleteWithEmptyPrivateReadsTheETagAndStillEnforcesStaleETag(t *testing.T) {
+	// Tainted resource: Terraform passes nil/empty PlannedPrivate to Delete.
+	for name, emptyPrivate := range map[string][]byte{"nil private": nil, "empty private object": []byte(`{}`)} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			applied := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(nil)))
+			tainted := &instance{typeName: applied.typeName, state: applied.state, private: emptyPrivate}
+
+			noErrors(t, "destroying tainted resource", h.destroy(tainted))
+			if h.api.row("api") != nil {
+				t.Error("tainted resource was not deleted")
+			}
+			del := h.api.calls("DELETE", "")[0]
+			if del.header.Get("If-Match") == "" || del.header.Get("Hostport-Owner") != "terraform/ci" {
+				t.Errorf("tainted delete headers: %v", del.header)
+			}
+		})
+	}
+
+	// Tainted resource already gone on the server: Read returns 404 and Delete succeeds cleanly.
+	t.Run("already deleted", func(t *testing.T) {
+		h := newHarness(t)
+		applied := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(nil)))
+		h.api.mu.Lock()
+		delete(h.api.rows, applied.state["id"].(string))
+		h.api.mu.Unlock()
+		tainted := &instance{typeName: applied.typeName, state: applied.state, private: nil}
+
+		noErrors(t, "destroying already-deleted tainted resource", h.destroy(tainted))
+		if dels := h.api.calls("DELETE", ""); len(dels) != 0 {
+			t.Errorf("expected no DELETE after 404 Read, got %d", len(dels))
+		}
+	})
+
+	// Untainted resource whose ETag went stale must still fail with 412 so concurrent edits are not overwritten.
+	t.Run("stale non-empty etag refused", func(t *testing.T) {
+		h := newHarness(t)
+		applied := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(nil)))
+		h.api.row("api").version++
+
+		if e := errorsOf(h.destroy(applied)); !strings.Contains(e, "changed since Terraform read it") {
+			t.Errorf("stale ETag delete answered %q", e)
+		}
+		if h.api.row("api") == nil {
+			t.Error("refused delete removed the resource")
+		}
+	})
+
+	// Tainted resource owned by another label must still be refused by the server's owner check.
+	t.Run("owned elsewhere refused", func(t *testing.T) {
+		h := newHarness(t)
+		applied := h.mustRefresh(h.mustApply("hostport_container", nil, containerConfig(nil)))
+		h.api.row("api").owner = "terraform/other"
+		tainted := &instance{typeName: applied.typeName, state: applied.state, private: nil}
+
+		if e := errorsOf(h.destroy(tainted)); !strings.Contains(e, "Owned by terraform/other") {
+			t.Errorf("delete of resource owned elsewhere answered %q", e)
+		}
+		if h.api.row("api") == nil {
+			t.Error("refused delete removed the resource")
+		}
+	})
+}
+
+func TestAnAppCreateWithAnalyticsConvergesAcrossTransientEdgeGateClosed(t *testing.T) {
+	gateDetail := "Analytics cannot be turned on for this app yet: it is not yet served through the HTTP edge, or the chosen mode is not available for it."
+
+	t.Run("public app converges after transient gate_closed and ETag change", func(t *testing.T) {
+		h := newHarness(t)
+		h.api.afterCreate["analytics"] = true
+		failuresLeft := 2
+		h.api.putHook = func(row *fakeRow, body map[string]any) (int, string, string) {
+			if failuresLeft > 0 {
+				failuresLeft--
+				// Simulate the HTTP edge staging a policy and bumping the ETag between retries.
+				row.version++
+				return http.StatusUnprocessableEntity, "gate_closed", gateDetail
+			}
+			return 0, "", ""
+		}
+
+		config := map[string]any{
+			"project_id": testProject, "name": "web", "public": true, "port": 3000,
+			"analytics":     map[string]any{"enabled": true, "mode": "server"},
+			"secret_env_wo": map[string]any{"API_TOKEN": "tok_analytics_1"},
+		}
+		applied := h.mustApply("hostport_app", nil, config)
+
+		puts := h.api.calls("PUT", "")
+		if len(puts) != 3 {
+			t.Fatalf("expected 3 PUT attempts (2 gate_closed + 1 success), got %d", len(puts))
+		}
+		if puts[0].header.Get("If-Match") == puts[1].header.Get("If-Match") {
+			t.Errorf("retry did not refresh ETag after server version bump: %q == %q",
+				puts[0].header.Get("If-Match"), puts[1].header.Get("If-Match"))
+		}
+		analytics := object(applied.state["analytics"])
+		if analytics["enabled"] != true || analytics["mode"] != "server" {
+			t.Errorf("state analytics after create: %v", applied.state["analytics"])
+		}
+		if strings.Contains(mustJSON(applied.state), "tok_analytics_1") || strings.Contains(string(applied.private), "tok_analytics_1") {
+			t.Fatal("secret_env_wo leaked into state or private")
+		}
+		if h.api.row("web").values["env.API_TOKEN"] != "tok_analytics_1" {
+			t.Errorf("secret_env_wo was not written on create: %v", h.api.row("web").values)
+		}
+		if ok, diff := h.unchanged(h.mustRefresh(applied), config); !ok {
+			t.Errorf("plan right after create with analytics has drift:\n%s", diff)
+		}
+	})
+
+	t.Run("default public app converges", func(t *testing.T) {
+		h := newHarness(t)
+		h.api.afterCreate["analytics"] = true
+		failuresLeft := 1
+		h.api.putHook = func(_ *fakeRow, _ map[string]any) (int, string, string) {
+			if failuresLeft > 0 {
+				failuresLeft--
+				return http.StatusUnprocessableEntity, "gate_closed", gateDetail
+			}
+			return 0, "", ""
+		}
+
+		config := map[string]any{
+			"project_id": testProject, "name": "default-pub", "port": 3000,
+			"analytics": map[string]any{"enabled": true, "mode": "server"},
+		}
+		applied := h.mustApply("hostport_app", nil, config)
+		if len(h.api.calls("PUT", "")) != 2 {
+			t.Fatalf("expected 2 PUT attempts, got %d", len(h.api.calls("PUT", "")))
+		}
+		if ok, diff := h.unchanged(h.mustRefresh(applied), config); !ok {
+			t.Errorf("plan right after create has drift:\n%s", diff)
+		}
+	})
+
+	t.Run("private app fails fast and tainted destroy cleans it up", func(t *testing.T) {
+		h := newHarness(t)
+		h.api.afterCreate["analytics"] = true
+		h.api.putHook = func(_ *fakeRow, _ map[string]any) (int, string, string) {
+			return http.StatusUnprocessableEntity, "gate_closed", gateDetail
+		}
+
+		config := map[string]any{
+			"project_id": testProject, "name": "internal-web", "public": false, "port": 3000,
+			"analytics": map[string]any{"enabled": true, "mode": "server"},
+		}
+		applied, diags := h.apply("hostport_app", nil, config)
+		if e := errorsOf(diags); !strings.Contains(e, "not yet served through the HTTP edge") {
+			t.Fatalf("expected gate_closed error, got %q", e)
+		}
+		if puts := len(h.api.calls("PUT", "")); puts != 1 {
+			t.Errorf("private app retried gate_closed %d times, want 1 attempt", puts)
+		}
+		// Simulate Terraform destroying the tainted resource with empty PlannedPrivate.
+		tainted := &instance{typeName: applied.typeName, state: applied.state, private: nil}
+		noErrors(t, "destroying tainted app after failed analytics", h.destroy(tainted))
+		if h.api.row("internal-web") != nil {
+			t.Error("tainted app was not deleted")
+		}
+	})
+
+	t.Run("permanent gate_closed stops after bounded retries", func(t *testing.T) {
+		h := newHarness(t)
+		h.api.afterCreate["analytics"] = true
+		h.api.putHook = func(_ *fakeRow, _ map[string]any) (int, string, string) {
+			return http.StatusUnprocessableEntity, "gate_closed", gateDetail
+		}
+
+		config := map[string]any{
+			"project_id": testProject, "name": "unqualified-web", "public": true, "port": 3000,
+			"analytics": map[string]any{"enabled": true, "mode": "server"},
+		}
+		applied, diags := h.apply("hostport_app", nil, config)
+		if e := errorsOf(diags); !strings.Contains(e, "not yet served through the HTTP edge") {
+			t.Fatalf("expected gate_closed error after retries exhausted, got %q", e)
+		}
+		if applied.state["id"] == nil {
+			t.Error("created app was lost from state after deferred update failed")
+		}
+		if puts := len(h.api.calls("PUT", "")); puts <= 1 {
+			t.Errorf("expected bounded retries on public app, got %d attempt(s)", puts)
+		}
+	})
+
+	t.Run("non-transient deferred error fails immediately", func(t *testing.T) {
+		h := newHarness(t)
+		h.api.afterCreate["analytics"] = true
+		h.api.putHook = func(_ *fakeRow, _ map[string]any) (int, string, string) {
+			return http.StatusUnprocessableEntity, "invalid_request", "Analytics refused these settings."
+		}
+
+		config := map[string]any{
+			"project_id": testProject, "name": "bad-rules", "public": true, "port": 3000,
+			"analytics": map[string]any{"enabled": true, "mode": "server"},
+		}
+		_, diags := h.apply("hostport_app", nil, config)
+		if e := errorsOf(diags); !strings.Contains(e, "Analytics refused these settings") {
+			t.Fatalf("expected invalid_request error, got %q", e)
+		}
+		if puts := len(h.api.calls("PUT", "")); puts != 1 {
+			t.Errorf("non-transient error retried %d times, want 1 attempt", puts)
+		}
+	})
 }

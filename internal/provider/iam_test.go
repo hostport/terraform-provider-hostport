@@ -355,14 +355,14 @@ func TestProviderOIDCAuthTokenExchange_DirectFileAndRequestURL(t *testing.T) {
 		base:     iam.server.URL,
 		http:     &http.Client{Timeout: 5 * time.Second, CheckRedirect: refuseRedirect},
 		clientID: "sp-oidc-1",
-		oidc:     &oidcAuthConfig{token: "eyJhbGciOiJSUzI1NiJ9.direct.sig"},
+		oidc:     &oidcAuthConfig{token: "NOTASECRET-oidc-direct-jwt-fixture"},
 	}
 	tok, err := client.bearer(context.Background())
 	if err != nil || tok != "tok-iam" {
 		t.Fatalf("direct OIDC exchange failed: tok=%q err=%v", tok, err)
 	}
 	if iam.lastGrantType != oidcTokenExchangeGrant || iam.lastSubjectTokenType != oidcJwtTokenType ||
-		iam.lastSubjectToken != "eyJhbGciOiJSUzI1NiJ9.direct.sig" || iam.lastClientID != "sp-oidc-1" {
+		iam.lastSubjectToken != "NOTASECRET-oidc-direct-jwt-fixture" || iam.lastClientID != "sp-oidc-1" {
 		t.Fatalf("unexpected RFC 8693 form: grant=%q type=%q sub=%q cid=%q",
 			iam.lastGrantType, iam.lastSubjectTokenType, iam.lastSubjectToken, iam.lastClientID)
 	}

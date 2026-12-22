@@ -24,12 +24,14 @@ A Hostport Web App, managed through the desired-state API.
 - `domains` (List of String) The custom domains it answers on, such as www.example.com, lowercase, at most 10. Each is verified in the project it is added to.
 - `env` (Map of String) Plain variables by name. A variable left out is no longer managed here and stays as it is.
 - `health_path` (String) The path a health check requests.
-- `instances` (Number) How many instances run.
+- `idle_timeout_seconds` (Number) On demand: seconds it serves nothing before its instances stop, from 300 to 3600. Defaults to 900.
+- `instances` (Number) How many instances run; On demand, the most it starts.
 - `max_instances` (Number) Autoscaling on CPU load from instances up to this many, within the plan's most; 0 runs a fixed number of instances.
 - `plan` (String) The plan it runs on, by name, such as Starter. Defaults to the Web App default plan. Changing it rebuilds the app on the new plan.
 - `port` (Number) The port the app listens on.
 - `public` (Boolean) Whether the app answers on its public hostname.
 - `region` (String) The region the app runs in, set when it is created. Defaults to the blueprint's region.
+- `requests_per_instance` (Number) On demand: the requests in flight one instance takes before another is started, from 1 to 250. Defaults to 50.
 - `secret_env_wo` (Map of String, Sensitive, Write-only) Secret variables by name. Write-only: never kept in state or plan. Needs Terraform or OpenTofu 1.11 or later. Raise secret_env_wo_version to send a changed value.
 - `secret_env_wo_version` (Number) Raise it to send every value in secret_env_wo again.
 - `size` (Attributes) CPU and memory of each instance, within the plan's range on a flexible plan, or the plan's own on a fixed one. (see [below for nested schema](#nestedatt--size))
