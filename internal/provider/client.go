@@ -46,13 +46,16 @@ type Client struct {
 	expires time.Time
 }
 
-// APIError is a refusal as the API words it: {error, detail}, a 422's findings, and a 409's owner.
+// APIError is a refusal as the API words it: {error, detail}, a 422's findings, a 409's owner,
+// and a 402 spend-envelope hold's approval link and request id.
 type APIError struct {
-	Status   int
-	Code     string    `json:"error"`
-	Detail   string    `json:"detail"`
-	Owner    string    `json:"owner"`
-	Findings []Finding `json:"findings"`
+	Status            int
+	Code              string    `json:"error"`
+	Detail            string    `json:"detail"`
+	Owner             string    `json:"owner"`
+	ApprovalRequestID string    `json:"approvalRequestId"`
+	ApprovalURL       string    `json:"approvalUrl"`
+	Findings          []Finding `json:"findings"`
 	// Projects refuses as {code, message} where the resource routes refuse as {error, detail}.
 	ProjectCode    string `json:"code"`
 	ProjectMessage string `json:"message"`
@@ -78,6 +81,12 @@ func (e *APIError) Error() string {
 		b.WriteString(e.ProjectCode)
 	default:
 		fmt.Fprintf(&b, "HTTP %d", e.Status)
+	}
+	if e.ApprovalURL != "" {
+		fmt.Fprintf(&b, "\nApprove in the Hostport portal: %s", e.ApprovalURL)
+	}
+	if e.ApprovalRequestID != "" {
+		fmt.Fprintf(&b, "\nApproval request ID: %s", e.ApprovalRequestID)
 	}
 	for _, f := range e.Findings {
 		if f.Path != "" {

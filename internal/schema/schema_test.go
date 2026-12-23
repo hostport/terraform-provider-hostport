@@ -69,8 +69,19 @@ func TestEveryPublishedTypeLoadsWithItsSecretsAndKeyedLists(t *testing.T) {
 		got  Field
 		want Kind
 	}{
+		{field("containers", "plan"), String},
+		{field("containers", "telemetry", "logs", "enabled"), Bool},
+		{field("containers", "telemetry", "logs", "retentionDays"), Integer},
+		{field("containers", "telemetry", "traces", "enabled"), Bool},
+		{field("containers", "telemetry", "metrics", "enabled"), Bool},
 		{field("containers", "registry", "credentials"), Secret},
 		{field("containers", "env"), Variables},
+		{field("functions", "plan"), String},
+		{field("functions", "telemetry", "logs", "enabled"), Bool},
+		{field("functions", "telemetry", "traces", "enabled"), Bool},
+		{field("workers", "telemetry", "logs", "enabled"), Bool},
+		{field("workers", "telemetry", "traces", "enabled"), Bool},
+		{field("workers", "telemetry", "metrics", "enabled"), Bool},
 		{field("events", "sources"), Children},
 		{field("events", "sources", "signingSecret"), Secret},
 		{field("identityPools", "clients"), Objects},
@@ -89,6 +100,9 @@ func TestEveryPublishedTypeLoadsWithItsSecretsAndKeyedLists(t *testing.T) {
 	}
 	if !field("events", "sources", "name").Required {
 		t.Error("a child's name is not required")
+	}
+	if field("functions", "telemetry", "metrics").Key == "metrics" {
+		t.Error("functions.telemetry should not advertise metrics")
 	}
 	if byKey["identityPools"].Name() != "hostport_iam_pool" || byKey["events"].Name() != "hostport_events_bus" {
 		t.Errorf("resource names: %s, %s", byKey["identityPools"].Name(), byKey["events"].Name())

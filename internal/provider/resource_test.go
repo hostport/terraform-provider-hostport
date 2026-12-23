@@ -67,14 +67,36 @@ func TestEveryTypeIsAResourceWithItsSecretsWriteOnly(t *testing.T) {
 		walk("", h.schemas[typeName].Block.Attributes)
 		return out
 	}
-	app, container, bus := attrs("hostport_app"), attrs("hostport_container"), attrs("hostport_events_bus")
-	for _, field := range []string{"idle_timeout_seconds", "requests_per_instance"} {
+	app, container, fn, worker, bus := attrs("hostport_app"), attrs("hostport_container"), attrs("hostport_function"),
+		attrs("hostport_worker"), attrs("hostport_events_bus")
+	for _, field := range []string{"plan", "idle_timeout_seconds", "requests_per_instance"} {
 		for _, res := range []struct {
 			name  string
 			attrs map[string]*tfprotov6.SchemaAttribute
 		}{{"hostport_app", app}, {"hostport_container", container}} {
 			if a := res.attrs[field]; a == nil || !a.Optional || !a.Computed {
 				t.Errorf("%s.%s is not optional and computed: %+v", res.name, field, a)
+			}
+		}
+	}
+	for _, res := range []struct {
+		name  string
+		attrs map[string]*tfprotov6.SchemaAttribute
+		has   []string
+		lacks []string
+	}{
+		{"hostport_container", container, []string{"plan", "telemetry.logs.enabled", "telemetry.logs.retention_days", "telemetry.traces.enabled", "telemetry.metrics.enabled"}, nil},
+		{"hostport_function", fn, []string{"plan", "telemetry.logs.enabled", "telemetry.logs.retention_days", "telemetry.traces.enabled"}, []string{"telemetry.metrics.enabled"}},
+		{"hostport_worker", worker, []string{"telemetry.logs.enabled", "telemetry.logs.retention_days", "telemetry.traces.enabled", "telemetry.metrics.enabled"}, nil},
+	} {
+		for _, field := range res.has {
+			if a := res.attrs[field]; a == nil || !a.Optional || !a.Computed {
+				t.Errorf("%s.%s is not optional and computed: %+v", res.name, field, a)
+			}
+		}
+		for _, field := range res.lacks {
+			if a := res.attrs[field]; a != nil {
+				t.Errorf("%s should not expose %s: %+v", res.name, field, a)
 			}
 		}
 	}
@@ -970,4 +992,37 @@ func TestAnAppCreateWithAnalyticsConvergesAcrossTransientEdgeGateClosed(t *testi
 			t.Errorf("non-transient error retried %d times, want 1 attempt", puts)
 		}
 	})
+}
+
+func TestSpendEnvelopeHoldShowsApprovalLinkAndStops(t *testing.T) {
+	h := newHarness(t)
+	approvalID := "11111111-2222-4333-8444-555555555555"
+	approvalURL := "https://portal.hostport.net/organization/billing/envelopes/approvals"
+	h.api.postHook = func(_, _ string, _ map[string]any) (int, map[string]any) {
+		return http.StatusPaymentRequired, map[string]any{
+			"error":             "spend_approval_required",
+			"detail":            "This change exceeds the spending envelope and waits for approval.",
+			"approvalRequestId": approvalID,
+			"approvalUrl":       approvalURL,
+		}
+	}
+
+	config := map[string]any{
+		"project_id": testProject, "name": "held-web", "region": "se-sto", "port": 3000,
+		"source": map[string]any{"repository": "https://github.com/acme/web"},
+	}
+	_, diags := h.apply("hostport_app", nil, config)
+	errText := errorsOf(diags)
+	if !strings.Contains(errText, approvalURL) {
+		t.Errorf("expected error to include approval URL %q, got %q", approvalURL, errText)
+	}
+	if !strings.Contains(errText, approvalID) {
+		t.Errorf("expected error to include approval request ID %q, got %q", approvalID, errText)
+	}
+	if h.api.row("held-web") != nil {
+		t.Error("held create created a resource")
+	}
+	if posts := len(h.api.calls("POST", "/apps")); posts != 1 {
+		t.Errorf("spend hold retried POST %d times, want 1", posts)
+	}
 }

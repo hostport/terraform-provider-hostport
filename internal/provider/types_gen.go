@@ -84,6 +84,7 @@ var Types = []schema.Type{
 		{Key: "idleTimeoutSeconds", Kind: schema.Integer, Description: "On demand: seconds it serves nothing before its instances stop, from 300 to 3600. Defaults to 900."},
 		{Key: "image", Kind: schema.String, Description: "The OCI image it runs, such as ghcr.io/acme/api:1.8 or ghcr.io/acme/api@sha256:<digest>. A new image deploys the container."},
 		{Key: "instances", Kind: schema.Integer, Description: "How many instances run; On demand, the most it starts."},
+		{Key: "plan", Kind: schema.String, Description: "The plan it runs on, by name, such as Hobby, Pro or Pay as you go. Defaults to the Container default plan. Changing it redeploys the container on the new plan."},
 		{Key: "port", Kind: schema.Integer, Description: "The port the container listens on."},
 		{Key: "public", Kind: schema.Bool, Description: "Whether the container answers on its public hostname and its custom domains."},
 		{Key: "region", Kind: schema.String, CreateOnly: true, Description: "The region the container runs in, set when it is created. Defaults to the blueprint's region."},
@@ -95,6 +96,20 @@ var Types = []schema.Type{
 		{Key: "size", Kind: schema.Object, Description: "CPU and memory of each instance, within the plan's range on a flexible plan, or the plan's own on a fixed one.", Fields: []schema.Field{
 			{Key: "cpuCores", Kind: schema.Number, Description: "CPU cores, such as 0.5."},
 			{Key: "memoryMb", Kind: schema.Integer, Description: "Memory in MB."},
+		}},
+		{Key: "telemetry", Kind: schema.Object, Description: "What its project's Observability Center keeps of its logs, traces and metrics.", Fields: []schema.Field{
+			{Key: "logs", Kind: schema.Object, Description: "Its logs.", Fields: []schema.Field{
+				{Key: "enabled", Kind: schema.Bool, Description: "Whether the signal is kept in the project's Observability Center. The project's first one creates the center."},
+				{Key: "retentionDays", Kind: schema.Integer, Description: "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date."},
+			}},
+			{Key: "metrics", Kind: schema.Object, Description: "Its metrics.", Fields: []schema.Field{
+				{Key: "enabled", Kind: schema.Bool, Description: "Whether the signal is kept in the project's Observability Center. The project's first one creates the center."},
+				{Key: "retentionDays", Kind: schema.Integer, Description: "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date."},
+			}},
+			{Key: "traces", Kind: schema.Object, Description: "Its traces.", Fields: []schema.Field{
+				{Key: "enabled", Kind: schema.Bool, Description: "Whether the signal is kept in the project's Observability Center. The project's first one creates the center."},
+				{Key: "retentionDays", Kind: schema.Integer, Description: "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date."},
+			}},
 		}},
 	}},
 	{Key: "databases", ResourceType: "database", Display: "Database", Fields: []schema.Field{
@@ -178,12 +193,23 @@ var Types = []schema.Type{
 		}},
 		{Key: "invokeAccess", Kind: schema.String, Description: "Who may call it over the internet: public, without a key; key, with the function key or a named key; private, only the apps attached to it."},
 		{Key: "memoryMb", Kind: schema.Integer, Description: "Memory each invocation gets, in MB, within the plan's most. Invocations already running keep theirs."},
+		{Key: "plan", Kind: schema.String, Description: "The plan it runs on, by name, such as Free or Pro. Defaults to the Function default plan."},
 		{Key: "queue", Kind: schema.String, CreateOnly: true, Description: "The job queue whose jobs it runs, as ${queues.<name>.id}. Set when it is created."},
 		{Key: "region", Kind: schema.String, CreateOnly: true, Description: "The region the function runs in, set when it is created. Defaults to the blueprint's region."},
 		{Key: "runtime", Kind: schema.String, CreateOnly: true, Description: "The runtime its code runs on, such as nodejs22. Set when it is created. Defaults to nodejs22."},
 		{Key: "source", Kind: schema.Object, Description: "The Git repository its code is built from, set when it is created.", Fields: []schema.Field{
 			{Key: "branch", Kind: schema.String, CreateOnly: true, Description: "The branch it is built from. Defaults to main."},
 			{Key: "repository", Kind: schema.String, CreateOnly: true, Description: "The repository's URL."},
+		}},
+		{Key: "telemetry", Kind: schema.Object, Description: "What its project's Observability Center keeps of its logs and traces.", Fields: []schema.Field{
+			{Key: "logs", Kind: schema.Object, Description: "Its logs.", Fields: []schema.Field{
+				{Key: "enabled", Kind: schema.Bool, Description: "Whether the signal is kept in the project's Observability Center. The project's first one creates the center."},
+				{Key: "retentionDays", Kind: schema.Integer, Description: "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date."},
+			}},
+			{Key: "traces", Kind: schema.Object, Description: "Its traces.", Fields: []schema.Field{
+				{Key: "enabled", Kind: schema.Bool, Description: "Whether the signal is kept in the project's Observability Center. The project's first one creates the center."},
+				{Key: "retentionDays", Kind: schema.Integer, Description: "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date."},
+			}},
 		}},
 		{Key: "timeoutSeconds", Kind: schema.Integer, Description: "How long an invocation may run, in seconds."},
 		{Key: "warmChildren", Kind: schema.Integer, Description: "Instances kept warm between invocations, at most what the plan allows. Each is billed while it is warm."},
@@ -331,6 +357,20 @@ var Types = []schema.Type{
 		{Key: "size", Kind: schema.Object, Description: "CPU and memory of each instance, within the plan's range on a flexible plan, or the plan's own on a fixed one.", Fields: []schema.Field{
 			{Key: "cpuCores", Kind: schema.Number, Description: "CPU cores, such as 0.5."},
 			{Key: "memoryMb", Kind: schema.Integer, Description: "Memory in MB."},
+		}},
+		{Key: "telemetry", Kind: schema.Object, Description: "What its project's Observability Center keeps of its logs, traces and metrics.", Fields: []schema.Field{
+			{Key: "logs", Kind: schema.Object, Description: "Its logs.", Fields: []schema.Field{
+				{Key: "enabled", Kind: schema.Bool, Description: "Whether the signal is kept in the project's Observability Center. The project's first one creates the center."},
+				{Key: "retentionDays", Kind: schema.Integer, Description: "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date."},
+			}},
+			{Key: "metrics", Kind: schema.Object, Description: "Its metrics.", Fields: []schema.Field{
+				{Key: "enabled", Kind: schema.Bool, Description: "Whether the signal is kept in the project's Observability Center. The project's first one creates the center."},
+				{Key: "retentionDays", Kind: schema.Integer, Description: "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date."},
+			}},
+			{Key: "traces", Kind: schema.Object, Description: "Its traces.", Fields: []schema.Field{
+				{Key: "enabled", Kind: schema.Bool, Description: "Whether the signal is kept in the project's Observability Center. The project's first one creates the center."},
+				{Key: "retentionDays", Kind: schema.Integer, Description: "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date."},
+			}},
 		}},
 	}},
 }
