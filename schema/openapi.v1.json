@@ -7273,6 +7273,12 @@
             "description": "The region the container runs in, set when it is created. Defaults to the blueprint's region.",
             "x-hostport-createOnly": true
           },
+          "plan": {
+            "type": "string",
+            "description": "The plan it runs on, by name, such as Hobby, Pro or Pay as you go. Defaults to the Container default plan. Changing it redeploys the container on the new plan.",
+            "x-hostport-takesEffect": "at-once",
+            "x-hostport-restarts": true
+          },
           "image": {
             "type": "string",
             "description": "The OCI image it runs, such as ghcr.io/acme/api:1.8 or ghcr.io/acme/api@sha256:<digest>. A new image deploys the container.",
@@ -7389,6 +7395,76 @@
             "description": "The custom domains it answers on, such as api.example.com, lowercase, at most 10. Each is verified in the project it is added to.",
             "x-hostport-takesEffect": "at-once",
             "x-hostport-restarts": true
+          },
+          "telemetry": {
+            "type": "object",
+            "properties": {
+              "logs": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether the signal is kept in the project's Observability Center. The project's first one creates the center.",
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  },
+                  "retentionDays": {
+                    "type": "integer",
+                    "description": "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Its logs."
+              },
+              "traces": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether the signal is kept in the project's Observability Center. The project's first one creates the center.",
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  },
+                  "retentionDays": {
+                    "type": "integer",
+                    "description": "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Its traces."
+              },
+              "metrics": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether the signal is kept in the project's Observability Center. The project's first one creates the center.",
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  },
+                  "retentionDays": {
+                    "type": "integer",
+                    "description": "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Its metrics."
+              }
+            },
+            "additionalProperties": false,
+            "description": "What its project's Observability Center keeps of its logs, traces and metrics."
           },
           "deletionProtection": {
             "type": "boolean",
@@ -7563,6 +7639,12 @@
             "type": "string",
             "description": "The region the function runs in, set when it is created. Defaults to the blueprint's region.",
             "x-hostport-createOnly": true
+          },
+          "plan": {
+            "type": "string",
+            "description": "The plan it runs on, by name, such as Free or Pro. Defaults to the Function default plan.",
+            "x-hostport-takesEffect": "at-once",
+            "x-hostport-restarts": false
           },
           "runtime": {
             "type": "string",
@@ -7777,6 +7859,55 @@
             },
             "additionalProperties": false,
             "description": "Its monthly caps, at which it is suspended until the next month or a resume. A cap left out keeps what the function has."
+          },
+          "telemetry": {
+            "type": "object",
+            "properties": {
+              "logs": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether the signal is kept in the project's Observability Center. The project's first one creates the center.",
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  },
+                  "retentionDays": {
+                    "type": "integer",
+                    "description": "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Its logs."
+              },
+              "traces": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether the signal is kept in the project's Observability Center. The project's first one creates the center.",
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  },
+                  "retentionDays": {
+                    "type": "integer",
+                    "description": "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Its traces."
+              }
+            },
+            "additionalProperties": false,
+            "description": "What its project's Observability Center keeps of its logs and traces."
           }
         },
         "additionalProperties": false
@@ -7967,6 +8098,76 @@
             "maximum": 300,
             "x-hostport-takesEffect": "next-restart-or-deploy",
             "x-hostport-restarts": false
+          },
+          "telemetry": {
+            "type": "object",
+            "properties": {
+              "logs": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether the signal is kept in the project's Observability Center. The project's first one creates the center.",
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  },
+                  "retentionDays": {
+                    "type": "integer",
+                    "description": "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Its logs."
+              },
+              "traces": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether the signal is kept in the project's Observability Center. The project's first one creates the center.",
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  },
+                  "retentionDays": {
+                    "type": "integer",
+                    "description": "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Its traces."
+              },
+              "metrics": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Whether the signal is kept in the project's Observability Center. The project's first one creates the center.",
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  },
+                  "retentionDays": {
+                    "type": "integer",
+                    "description": "How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "x-hostport-takesEffect": "at-once",
+                    "x-hostport-restarts": false
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Its metrics."
+              }
+            },
+            "additionalProperties": false,
+            "description": "What its project's Observability Center keeps of its logs, traces and metrics."
           },
           "env": {
             "type": "array",

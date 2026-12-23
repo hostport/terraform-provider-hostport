@@ -31,6 +31,7 @@ A Hostport Worker, managed through the desired-state API.
 - `secret_env_wo_version` (Number) Raise it to send every value in secret_env_wo again.
 - `shutdown_grace_seconds` (Number) Seconds an instance has to exit after SIGTERM before it is killed. Defaults to 30.
 - `size` (Attributes) CPU and memory of each instance, within the plan's range on a flexible plan, or the plan's own on a fixed one. (see [below for nested schema](#nestedatt--size))
+- `telemetry` (Attributes) What its project's Observability Center keeps of its logs, traces and metrics. (see [below for nested schema](#nestedatt--telemetry))
 
 ### Read-Only
 
@@ -45,6 +46,39 @@ Optional:
 
 - `cpu_cores` (Number) CPU cores, such as 0.5.
 - `memory_mb` (Number) Memory in MB.
+
+<a id="nestedatt--telemetry"></a>
+### Nested Schema for `telemetry`
+
+Optional:
+
+- `logs` (Attributes) Its logs. (see [below for nested schema](#nestedatt--telemetry--logs))
+- `metrics` (Attributes) Its metrics. (see [below for nested schema](#nestedatt--telemetry--metrics))
+- `traces` (Attributes) Its traces. (see [below for nested schema](#nestedatt--telemetry--traces))
+
+<a id="nestedatt--telemetry--logs"></a>
+### Nested Schema for `telemetry.logs`
+
+Optional:
+
+- `enabled` (Boolean) Whether the signal is kept in the project's Observability Center. The project's first one creates the center.
+- `retention_days` (Number) How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.
+
+<a id="nestedatt--telemetry--metrics"></a>
+### Nested Schema for `telemetry.metrics`
+
+Optional:
+
+- `enabled` (Boolean) Whether the signal is kept in the project's Observability Center. The project's first one creates the center.
+- `retention_days` (Number) How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.
+
+<a id="nestedatt--telemetry--traces"></a>
+### Nested Schema for `telemetry.traces`
+
+Optional:
+
+- `enabled` (Boolean) Whether the signal is kept in the project's Observability Center. The project's first one creates the center.
+- `retention_days` (Number) How many days it is kept, from 1 up to the longest the organization's Observability plan keeps it. A change keeps new data that long; what was kept expires on its own date.
 
 ## Import
 

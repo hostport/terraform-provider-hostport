@@ -29,6 +29,8 @@ type fakeAPI struct {
 	// operationAnswers returns the GET /v1/operations/{id} payload when set, letting tests drive retention or failure steps.
 	operationAnswers func(id, rowID string, call int) map[string]any
 	operationCalls   map[string]int
+	// postHook runs before a POST creates a row; a non-zero status responds with that status and JSON payload.
+	postHook func(project, key string, body map[string]any) (int, map[string]any)
 	// putHook runs before a PUT mutates the row; a non-zero status refuses the write with that error.
 	putHook  func(row *fakeRow, body map[string]any) (status int, code, detail string)
 	projects map[string]map[string]any
@@ -216,6 +218,12 @@ func (f *fakeAPI) create(w http.ResponseWriter, r *http.Request, project, key st
 	if !strings.HasPrefix(owner, "terraform/") || r.Header.Get("Idempotency-Key") == "" {
 		refuse(w, http.StatusBadRequest, "invalid_owner", "A create states a Terraform owner and an idempotency key.")
 		return
+	}
+	if f.postHook != nil {
+		if status, payload := f.postHook(project, key, body); status != 0 {
+			answer(w, status, payload)
+			return
+		}
 	}
 	settings, _ := body["settings"].(map[string]any)
 	var findings []any
